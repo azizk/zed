@@ -1953,7 +1953,10 @@ pub(crate) async fn restore_or_create_workspace(
             created_windows
         });
 
-        for (window, multi_workspace) in created_windows {
+        let restore_window = async |window: WindowHandle<MultiWorkspace>,
+                                    multi_workspace: workspace::SerializedMultiWorkspace,
+                                    app_state: Arc<AppState>,
+                                    cx: &mut AsyncApp| {
             let result = match multi_workspace.active_workspace.location {
                 SerializedWorkspaceLocation::Local => restore_local_workspace_in_window(
                     window,
@@ -2000,11 +2003,10 @@ pub(crate) async fn restore_or_create_workspace(
                     )
                     .await;
                 }
-                Err(error) => {
+                Err(ref error) => {
                     log::error!("Failed to restore workspace: {error:#}");
-                    error_count += 1;
                 }
-            }
+            };
 
             if window
                 .read_with(cx, |multi_workspace, cx| {
@@ -2032,9 +2034,27 @@ pub(crate) async fn restore_or_create_workspace(
                     multi_workspace.finish_restore(cx);
                 })?;
             }
-        }
 
-        if error_count > 0 {
+            anyhow::Ok(result.is_ok())
+        };
+
+        let restore_tasks = created_windows
+            .into_iter()
+            .map(|(window, multi_workspace)| {
+                let app_state = app_state.clone();
+                cx.spawn(async move |cx| {
+                    restore_window(window, multi_workspace, app_state, cx).await
+                })
+            });
+
+        let any_restore_failed = future::join_all(restore_tasks).await.into_iter().try_fold(
+            false,
+            |any_restore_failed, result| {
+                result.map(|restore_failed| any_restore_failed || restore_failed)
+            },
+        )?;
+
+        if any_restore_failed || error_count > 0 {
             let message = restore_errors_message(error_count);
 
             let toast_shown = cx.update(|cx| {
